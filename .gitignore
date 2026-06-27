@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Flow Kit upstream (has its own repo)
+flowkit/
+
+# Runtime artifacts
+.flowkit_cache.json
+.flowkit_cache/
+.tracking
+
+# IDE
+.vscode/
+.idea/
+AGENTS.md

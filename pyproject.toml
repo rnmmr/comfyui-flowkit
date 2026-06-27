@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-flowkit"
+description = "Flow Kit nodes for ComfyUI — generate images via Google Flow / Nano Banana 2"
+version = "0.2.0"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = ["requests", "Pillow", "numpy"]
+
+[project.urls]
+Repository = "https://github.com/rnmmr/comfyui-flowkit"
+
+[tool.comfy]
+PublisherId = "mmr"
+DisplayName = "ComfyUI-FlowKit"
