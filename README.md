@@ -35,6 +35,9 @@ pip install requests Pillow numpy
 | **FlowKit 生成图片** | Text-to-image with optional reference images, model & ratio selection |
 | **FlowKit 上传图片** | Upload local image to Flow Kit with metadata embedding |
 | **FlowKit 预览图片** | Preview image by `media_id` |
+| **FlowKit 生成视频** | Image-to-video (i2v) with optional end frame for scene chaining |
+| **FlowKit 视频超分** | Upscale video to 4K |
+| **FlowKit 图片超分** | Upscale image via Google Flow upsampleImage |
 
 ## Usage
 

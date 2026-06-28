@@ -194,6 +194,73 @@ class FlowKitClient:
         r.raise_for_status()
         return r.json()
 
+    # ── 视频 API ──
+
+    def generate_video(self, start_image_media_id, prompt, project_id, scene_id="",
+                       aspect_ratio="VIDEO_ASPECT_RATIO_PORTRAIT",
+                       end_image_media_id=None, user_paygate_tier="PAYGATE_TIER_TWO"):
+        """图生视频 (i2v)。可选 end_image_media_id 做场景衔接。"""
+        body = {
+            "start_image_media_id": start_image_media_id,
+            "prompt": prompt,
+            "project_id": project_id,
+            "scene_id": scene_id or f"scene_{int(__import__('time').time())}",
+            "aspect_ratio": aspect_ratio,
+            "user_paygate_tier": user_paygate_tier,
+        }
+        if end_image_media_id:
+            body["end_image_media_id"] = end_image_media_id
+        r = requests.post(f"{self.base}/api/flow/generate-video", json=body, timeout=60)
+        r.raise_for_status()
+        return r.json()
+
+    def generate_video_refs(self, reference_media_ids, prompt, project_id, scene_id="",
+                            aspect_ratio="VIDEO_ASPECT_RATIO_PORTRAIT",
+                            user_paygate_tier="PAYGATE_TIER_TWO"):
+        """参考图生视频 (r2v)。"""
+        body = {
+            "reference_media_ids": reference_media_ids,
+            "prompt": prompt,
+            "project_id": project_id,
+            "scene_id": scene_id or f"scene_{int(__import__('time').time())}",
+            "aspect_ratio": aspect_ratio,
+            "user_paygate_tier": user_paygate_tier,
+        }
+        r = requests.post(f"{self.base}/api/flow/generate-video-refs", json=body, timeout=60)
+        r.raise_for_status()
+        return r.json()
+
+    def upscale_video(self, media_id, scene_id="",
+                      aspect_ratio="VIDEO_ASPECT_RATIO_PORTRAIT",
+                      resolution="VIDEO_RESOLUTION_4K"):
+        """视频超分。"""
+        body = {
+            "media_id": media_id,
+            "scene_id": scene_id or f"scene_{int(__import__('time').time())}",
+            "aspect_ratio": aspect_ratio,
+            "resolution": resolution,
+        }
+        r = requests.post(f"{self.base}/api/flow/upscale-video", json=body, timeout=60)
+        r.raise_for_status()
+        return r.json()
+
+    def upscale_image(self, media_id, aspect_ratio="IMAGE_ASPECT_RATIO_PORTRAIT"):
+        """图片超分。"""
+        body = {
+            "media_id": media_id,
+            "aspect_ratio": aspect_ratio,
+        }
+        r = requests.post(f"{self.base}/api/flow/upscale-image", json=body, timeout=60)
+        r.raise_for_status()
+        return r.json()
+
+    def check_video_status(self, operations):
+        """轮询视频生成状态。返回 {"done": bool, "result": ...} 等。"""
+        r = requests.post(f"{self.base}/api/flow/check-status",
+                          json={"operations": operations}, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
     def get_media_url(self, media_id):
         """Get image data or URL for a media_id.
 
@@ -640,6 +707,288 @@ class FlowKitCreateCollection:
         return (collection_id, info)
 
 
+# 视频比例 → Flow Kit API 内部值
+_VIDEO_ASPECT_MAP = {
+    "竖版": "VIDEO_ASPECT_RATIO_PORTRAIT",
+    "横版": "VIDEO_ASPECT_RATIO_LANDSCAPE",
+}
+
+
+class FlowKitGenerateVideo:
+    """通过图片生成视频 (i2v)。视频生成是异步的，节点会轮询等待完成。
+    需要 Flow Kit 后端和 Chrome 扩展同时运行。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "起始帧图片"}),
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+            },
+            "optional": {
+                "project_id": ("STRING", {"default": ""}),
+                "end_image": ("IMAGE", {"tooltip": "结束帧图片（用于场景衔接，可选）"}),
+                "aspect_ratio": (list(_VIDEO_ASPECT_MAP.keys()), {"default": "竖版"}),
+                "user_paygate_tier": (["PAYGATE_TIER_ONE", "PAYGATE_TIER_TWO"], {"default": "PAYGATE_TIER_TWO"}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("video_url", "media_id", "info")
+    FUNCTION = "run"
+    CATEGORY = "FlowKit"
+
+    @staticmethod
+    def IS_CHANGED(**kwargs):
+        return float("inf")
+
+    def run(self, image, prompt, project_id="", end_image=None,
+            aspect_ratio="竖版", user_paygate_tier="PAYGATE_TIER_TWO"):
+        import time as _time
+
+        server_url = _get_server("")
+        project_id = _get_project_id(project_id)
+        if not project_id:
+            raise RuntimeError("未设置 project_id — 请先运行 FlowKitProject 节点")
+
+        client = FlowKitClient(server_url)
+
+        # 上传起始帧
+        start_pil = _tensor_to_pil(image)
+        start_meta = _read_metadata(start_pil)
+        start_hash = _tensor_hash(image)
+        if start_meta["media_id"] and start_meta["project_id"] == project_id and start_meta["hash"] == start_hash:
+            start_mid = start_meta["media_id"]
+        else:
+            start_mid = client.upload_pil_image(start_pil, project_id)
+
+        # 上传结束帧（可选）
+        end_mid = None
+        if end_image is not None:
+            end_pil = _tensor_to_pil(end_image)
+            end_meta = _read_metadata(end_pil)
+            end_hash = _tensor_hash(end_image)
+            if end_meta["media_id"] and end_meta["project_id"] == project_id and end_meta["hash"] == end_hash:
+                end_mid = end_meta["media_id"]
+            else:
+                end_mid = client.upload_pil_image(end_pil, project_id)
+
+        api_ratio = _VIDEO_ASPECT_MAP.get(aspect_ratio, "VIDEO_ASPECT_RATIO_PORTRAIT")
+
+        try:
+            result = client.generate_video(
+                start_image_media_id=start_mid,
+                prompt=prompt,
+                project_id=project_id,
+                aspect_ratio=api_ratio,
+                end_image_media_id=end_mid,
+                user_paygate_tier=user_paygate_tier,
+            )
+        except Exception as e:
+            raise RuntimeError(f"提交视频生成失败: {e}")
+
+        # 轮询等待完成（视频生成需要 2-5 分钟）
+        operations = result.get("operations") or result.get("data", {}).get("operations")
+        if not operations:
+            # 可能直接返回了结果
+            media_id = result.get("media_id") or result.get("data", {}).get("media_id", "")
+            url = result.get("url") or result.get("data", {}).get("url", "")
+            return (url, media_id, f"直接返回 | {media_id[:8]}...")
+
+        logger.info("视频生成已提交，开始轮询...")
+        timeout = 600  # 10 分钟超时
+        start = _time.time()
+        while _time.time() - start < timeout:
+            _time.sleep(15)
+            try:
+                status = client.check_video_status(operations)
+            except Exception as e:
+                logger.warning("轮询失败: %s，继续等待...", e)
+                continue
+
+            data = status.get("data", status)
+            if isinstance(data, dict):
+                # 检查是否完成
+                if data.get("done") or data.get("status") == "COMPLETED":
+                    media_id = data.get("media_id", "")
+                    url = data.get("url") or data.get("output_url", "")
+                    return (url, media_id, f"完成 | {media_id[:8]}...")
+                # 检查是否有错误
+                if data.get("error") or data.get("status") == "FAILED":
+                    raise RuntimeError(f"视频生成失败: {data}")
+
+        raise RuntimeError("视频生成超时（10分钟）")
+
+
+class FlowKitUpscaleVideo:
+    """视频超分到 4K。需要 Flow Kit 后端和 Chrome 扩展同时运行。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "media_id": ("STRING", {"tooltip": "要超分的视频 media_id"}),
+            },
+            "optional": {
+                "project_id": ("STRING", {"default": ""}),
+                "aspect_ratio": (list(_VIDEO_ASPECT_MAP.keys()), {"default": "竖版"}),
+                "resolution": (["VIDEO_RESOLUTION_4K", "VIDEO_RESOLUTION_1080P"], {"default": "VIDEO_RESOLUTION_4K"}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("video_url", "media_id", "info")
+    FUNCTION = "run"
+    CATEGORY = "FlowKit"
+
+    @staticmethod
+    def IS_CHANGED(**kwargs):
+        return float("inf")
+
+    def run(self, media_id, project_id="", aspect_ratio="竖版",
+            resolution="VIDEO_RESOLUTION_4K"):
+        import time as _time
+
+        server_url = _get_server("")
+        project_id = _get_project_id(project_id) if not project_id else project_id
+
+        client = FlowKitClient(server_url)
+        api_ratio = _VIDEO_ASPECT_MAP.get(aspect_ratio, "VIDEO_ASPECT_RATIO_PORTRAIT")
+
+        try:
+            result = client.upscale_video(
+                media_id=media_id,
+                aspect_ratio=api_ratio,
+                resolution=resolution,
+            )
+        except Exception as e:
+            raise RuntimeError(f"提交超分失败: {e}")
+
+        operations = result.get("operations") or result.get("data", {}).get("operations")
+        if not operations:
+            out_mid = result.get("media_id") or result.get("data", {}).get("media_id", "")
+            url = result.get("url") or result.get("data", {}).get("url", "")
+            return (url, out_mid, f"直接返回 | {out_mid[:8]}...")
+
+        logger.info("视频超分已提交，开始轮询...")
+        timeout = 600
+        start = _time.time()
+        while _time.time() - start < timeout:
+            _time.sleep(15)
+            try:
+                status = client.check_video_status(operations)
+            except Exception as e:
+                logger.warning("轮询失败: %s，继续等待...", e)
+                continue
+
+            data = status.get("data", status)
+            if isinstance(data, dict):
+                if data.get("done") or data.get("status") == "COMPLETED":
+                    out_mid = data.get("media_id", "")
+                    url = data.get("url") or data.get("output_url", "")
+                    return (url, out_mid, f"完成 | {out_mid[:8]}...")
+                if data.get("error") or data.get("status") == "FAILED":
+                    raise RuntimeError(f"视频超分失败: {data}")
+
+        raise RuntimeError("视频超分超时（10分钟）")
+
+
+class FlowKitUpscaleImage:
+    """图片超分。需要 Flow Kit 后端和 Chrome 扩展同时运行。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "要超分的图片"}),
+            },
+            "optional": {
+                "project_id": ("STRING", {"default": ""}),
+                "aspect_ratio": (list(_ASPECT_MAP.keys()), {"default": "1:1 竖版"}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("image", "media_id", "info")
+    FUNCTION = "run"
+    CATEGORY = "FlowKit"
+
+    @staticmethod
+    def IS_CHANGED(**kwargs):
+        return float("inf")
+
+    def run(self, image, project_id="", aspect_ratio="1:1 竖版"):
+        import time as _time
+
+        server_url = _get_server("")
+        project_id = _get_project_id(project_id)
+        if not project_id:
+            raise RuntimeError("未设置 project_id — 请先运行 FlowKitProject 节点")
+
+        client = FlowKitClient(server_url)
+
+        # 上传图片获取 media_id
+        pil_img = _tensor_to_pil(image)
+        meta = _read_metadata(pil_img)
+        img_hash = _tensor_hash(image)
+        if meta["media_id"] and meta["project_id"] == project_id and meta["hash"] == img_hash:
+            src_mid = meta["media_id"]
+        else:
+            src_mid = client.upload_pil_image(pil_img, project_id)
+
+        api_ratio = _ASPECT_MAP.get(aspect_ratio, "IMAGE_ASPECT_RATIO_PORTRAIT")
+
+        try:
+            result = client.upscale_image(media_id=src_mid, aspect_ratio=api_ratio)
+        except Exception as e:
+            raise RuntimeError(f"图片超分失败: {e}")
+
+        # 解析结果 — 可能直接返回图片或 operations
+        media_id = result.get("media_id", "")
+        url = result.get("url") or result.get("output_url", "")
+
+        # 如果返回 operations，需要轮询
+        operations = result.get("operations") or result.get("data", {}).get("operations")
+        if operations:
+            logger.info("图片超分已提交，开始轮询...")
+            timeout = 300
+            start = _time.time()
+            while _time.time() - start < timeout:
+                _time.sleep(5)
+                try:
+                    status = client.check_video_status(operations)
+                except Exception as e:
+                    logger.warning("轮询失败: %s，继续等待...", e)
+                    continue
+                data = status.get("data", status)
+                if isinstance(data, dict):
+                    if data.get("done") or data.get("status") == "COMPLETED":
+                        media_id = data.get("media_id", "")
+                        url = data.get("url") or data.get("output_url", "")
+                        break
+                    if data.get("error") or data.get("status") == "FAILED":
+                        raise RuntimeError(f"图片超分失败: {data}")
+            else:
+                raise RuntimeError("图片超分超时（5分钟）")
+
+        # 下载结果图片
+        if url:
+            resp = requests.get(url, timeout=30)
+            resp.raise_for_status()
+            out_pil = Image.open(io.BytesIO(resp.content)).convert("RGB")
+        elif media_id:
+            out_pil = client.get_image(media_id)
+        else:
+            raise RuntimeError(f"超分返回无结果: {str(result)[:300]}")
+
+        out_hash = _image_hash(out_pil)
+        _embed_metadata(out_pil, media_id or src_mid, project_id, out_hash)
+        out_tensor = _pil_to_tensor(out_pil)
+        w, h = out_pil.size
+        info = f"{w}x{h} | {media_id[:8]}..." if media_id else f"{w}x{h}"
+        return (out_tensor, media_id, info)
+
+
 # ═══════════════════════════════════════════════════════════════
 #  注册
 # ═══════════════════════════════════════════════════════════════
@@ -650,6 +999,9 @@ NODE_CLASS_MAPPINGS = {
     "FlowKitGenerate": FlowKitGenerate,
     "FlowKitUpdateImage": FlowKitUpdateImage,
     "FlowKitPreview": FlowKitPreview,
+    "FlowKitGenerateVideo": FlowKitGenerateVideo,
+    "FlowKitUpscaleVideo": FlowKitUpscaleVideo,
+    "FlowKitUpscaleImage": FlowKitUpscaleImage,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -658,6 +1010,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FlowKitGenerate": "FlowKit 生成图片",
     "FlowKitUpdateImage": "FlowKit 上传图片",
     "FlowKitPreview": "FlowKit 预览图片",
+    "FlowKitGenerateVideo": "FlowKit 生成视频",
+    "FlowKitUpscaleVideo": "FlowKit 视频超分",
+    "FlowKitUpscaleImage": "FlowKit 图片超分",
 }
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
